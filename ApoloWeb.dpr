@@ -16,6 +16,7 @@ uses
   uMonitorConexao in 'uMonitorConexao.pas',
   uSincronizacao in 'uSincronizacao.pas',
   uDocEletronicoNF in 'uDocEletronicoNF.pas',
+  uPedidosERP in 'uPedidosERP.pas',
   uCancelamentoNF in '..\Comun\uCancelamentoNF.pas',
   uInstanciaUnica in 'uInstanciaUnica.pas',
   uFrmConfigConexao in 'uFrmConfigConexao.pas' {FrmConfigConexao},

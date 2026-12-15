@@ -133,6 +133,7 @@ begin
     FBridge.OnRetransmitir := DoRetransmitir;
   FBridge.OnRegerarNFCe := DoRegerarNFCe;
     FBridge.OnUploadVenda := DoUploadVenda;
+    FBridge.OnEnviarPendentes := FUploadWorker.EnfileirarPendentes;
     FBridge.OnSincronizar := DoSincronizarDados;
     FBridge.OnForcarSincronizacao := DoForcarSincronizacao;
     FBridge.OnFecharApp := DoFecharApp;

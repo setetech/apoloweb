@@ -26,6 +26,12 @@ const
   // presa no caixa, retentando para sempre (27/10, REALLOUCAS caixa 11).
   TAM_NOME_CLIENTE = 60;
 
+  // Limite de um pagamento da tela Pagamento (cada linha de cupom_pagamentos,
+  // transacao TEF ou cobranca PIX): o valor tem que ser MENOR que ele -
+  // 100.000,00 ja e recusado, o maior aceito e 99.999,99. Espelha
+  // VALOR_LIMITE_PAGAMENTO de web/js/payment.js.
+  VALOR_LIMITE_PAGAMENTO = 100000.00;
+
   // Configuracao XML/INI
   ARQ_CONFIG_XML = 'C:\Apolo\Apolo.xml';
   ARQ_CONFIG_INI = 'C:\Apolo\Apolo.ini';

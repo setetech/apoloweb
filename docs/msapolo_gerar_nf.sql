@@ -27,8 +27,9 @@
 --                vem com codcli 0 (consumidor nao identificado)
 --
 -- ORCAMENTO (22/10/2026): venda do PDV com codoper='O' (aba F7 Orcamento) vira
--- MSNF com POSICAO='O', sem chave, numnota 0, serie/especie nulas (nao e'
--- documento fiscal) e SEM financeiro (MSLANC/MSPARCELAS/MSNFCOB). Os itens vao
+-- MSNF com POSICAO='O', sem chave, numnota 0, serie/especie do msseriedoc da
+-- filial como a 3185 grava o pedido em orcamento (nao e' documento fiscal;
+-- desde 04/12/2026 - especie nula dava ORA-01400 onde MSNF.ESPECIE e' NOT NULL) e SEM financeiro (MSLANC/MSPARCELAS/MSNFCOB). Os itens vao
 -- para a MSMOV normalmente. O job (msapolo_job_gerar_nf.sql) pega 'O' sem chave.
 --
 -- NAO movimenta estoque. A 3185 tambem nao baixa MSEST no faturamento (so
@@ -375,13 +376,22 @@ BEGIN
 
   -- Numeracao. A serie e' a do caixa, em msapolo_caixa.serie_nfce; o numero
   -- vem da chave da NFC-e autorizada.
-  -- Orcamento nao e' documento fiscal: sem chave, numnota 0, sem serie/especie.
+  -- Orcamento nao e' documento fiscal: sem chave e numnota 0. Serie/especie
+  -- como a 3185 grava o pedido em orcamento (msseriedoc da filial). Especie
+  -- nula dava ORA-01400 onde MSNF.ESPECIE e' NOT NULL (CABUL, 04/12/2026).
   IF v_orcamento THEN
     v_chave    := NULL;
     nf.posicao := 'O';
     nf.numnota := 0;
-    nf.serie   := NULL;
-    nf.especie := NULL;
+    BEGIN
+      SELECT serie, modelo INTO nf.serie, nf.especie
+        FROM msseriedoc
+       WHERE codfilial = nf.codfilial AND coddoc = tipodoc.coddoc;
+    EXCEPTION WHEN NO_DATA_FOUND OR TOO_MANY_ROWS THEN
+      nf.serie   := NULL;
+      nf.especie := '55';
+    END;
+    nf.especie := NVL(nf.especie, '55');
   ELSE
   nf.numnota := NumNotaDaChave(v_chave);
 
@@ -459,6 +469,8 @@ BEGIN
 
   SELECT NVL(MAX(numped), 0) + 1 INTO nf.numped FROM msnf;
 
+  -- O docs/msapolo_pedido.sql troca a linha abaixo pela MSAPOLO_GRAVAR_NF
+  -- (pedido do ERP faturado no PDV): rode-o de novo depois deste script
   INSERT INTO msnf VALUES nf;
 
   -- det do XML autorizado, para o ICMS dos itens (4.5)

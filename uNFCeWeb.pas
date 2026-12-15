@@ -5,13 +5,13 @@ interface
 uses
   System.SysUtils, System.Classes, System.DateUtils, System.JSON, System.Math,  Winapi.Windows,
   System.IniFiles, System.IOUtils,
-  // ACBrDFe.Conversao vem ANTES de pcnConversaoNFe de proposito: as duas
+  // ACBrDFe.Conversao vem ANTES de ACBrNFe.Conversao de proposito: as duas
   // declaram StrToCSTICMS/StrToCSOSNIcms com assinaturas diferentes, e o
-  // codigo existente usa a forma (out ok, s) da pcnConversaoNFe, que precisa
-  // ganhar a resolucao. De ACBrDFe.Conversao so se usa TCSTIBSCBS, qualificado.
-  ACBrBase, ACBrDFe, ACBrDFe.Conversao,
-  ACBrNFe, ACBrNFeNotasFiscais, pcnConversao,pcnConversaoNFe,uTypesApoloWeb,
-  Uni,uConstantesWeb, uContingencia,Data.db,  uSQLiteDB, Winapi.ShellAPI, uSyncLog;
+  // codigo existente usa a forma (out ok, s) da ACBrNFe.Conversao, que precisa
+  // ganhar a resolucao. Da ACBrDFe.Conversao so se usa TCSTIBSCBS, qualificado.
+  ACBrDFe.Conversao, ACBrUtil.Base, ACBrBase, ACBrDFe,
+  ACBrNFe, ACBrNFeNotasFiscais,ACBrNFe.Conversao,uTypesApoloWeb,
+  Uni,uConstantesWeb, uContingencia,Data.db,  uSQLiteDB, Winapi.ShellAPI, uSyncLog, pcnConversao;
 
 type
   // Reducao de aliquota de um dos tributos (gRed do XML). pAliqEfet e' a
@@ -1235,6 +1235,11 @@ begin
   end;
 
   try
+    // Sem nota carregada: se ficou na memoria a ultima NFCe emitida ou
+    // reimpressa, o EnviarEvento do ACBr exige que a chave do evento esteja
+    // entre elas e recusa com "Nao existe NFe com a chave [...] carregada"
+    // (chamado 19797). Chave e protocolo ja vem do cupom.
+    FACBrNFe.NotasFiscais.Clear;
     FACBrNFe.EventoNFe.Evento.Clear;
     with FACBrNFe.EventoNFe.Evento.New do
     begin
@@ -1424,7 +1429,7 @@ begin
 
     with FACBrNFe.NotasFiscais.Items[0].NFe do
     begin
-      Ide.cUF := UFtoCUF(FUF);
+      Ide.cUF := UFparaCodigoUF(FUF);
       Ide.natOp := 'VENDA';
       Ide.modelo := 65; // NFCe
       Ide.serie := LQuery.FieldByName('serienfce').AsInteger;

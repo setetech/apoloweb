@@ -12,6 +12,7 @@ const ApoloApp = {
     POS.init();
     Products.init();
     Customers.init();
+    Pedidos.init();
     Payment.init();
     TEFInterativo.init();
     NFCePanel.init();
@@ -248,6 +249,16 @@ const ApoloApp = {
         // Resultado do CNC disparado pela aba TEF
         TEFInterativo.fechar();
         TEFAdm.onResultadoEstorno(data);
+        break;
+
+      case 'pedidosERP':
+        // Lista de pedidos em orcamento (F7)
+        Pedidos.onLista(data);
+        break;
+
+      case 'pedidoCarregado':
+        // Pedido reservado no ERP e registrado na venda (ou o motivo de nao)
+        Pedidos.onCarregado(data);
         break;
 
       case 'atualizacaoProgresso':

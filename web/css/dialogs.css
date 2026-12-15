@@ -414,3 +414,18 @@
 
 /* Logotipo (login e cabecalho do PDV) abre a ajuda com duplo clique */
 .ajuda-gatilho { cursor: help; user-select: none; }
+
+/* Pedidos do ERP em orcamento (F7) */
+.pedidos-busca { display: flex; gap: 8px; }
+.pedidos-busca input { flex: 1; }
+.pedidos-busca select { width: auto; min-width: 110px; }
+.pedidos-situacao { margin-top: 8px; min-height: 1.4em; color: var(--text-secondary); }
+.pedidos-situacao.pedidos-erro { color: var(--accent-danger); }
+.data-table .pedido-num,
+.data-table .pedido-total { font-family: var(--font-mono); }
+.data-table .pedido-total { text-align: right; }
+.data-table .pedido-cliente { max-width: 230px; }
+.data-table .pedido-vendedor { max-width: 150px; }
+.data-table .pedido-cliente,
+.data-table .pedido-vendedor { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.data-table tr.pedido-em-uso td { opacity: .5; }

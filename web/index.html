@@ -201,7 +201,7 @@
         <button class="fkey" data-key="F4"><span class="fkey-label">F4</span><span class="fkey-text">Pagamento</span></button>
         <button class="fkey" data-key="F5"><span class="fkey-label">F5</span><span class="fkey-text">Carga Geral</span></button>
         <button class="fkey" data-key="F6"><span class="fkey-label">F6</span><span class="fkey-text">Cancelar Item</span></button>
-        <button class="fkey" data-key="F7"><span class="fkey-label">F7</span><span class="fkey-text">Pre-Venda</span></button>
+        <button class="fkey" data-key="F7" title="Carregar pedido do ERP em orcamento"><span class="fkey-label">F7</span><span class="fkey-text">Pedidos</span></button>
         <button class="fkey" data-key="F8"><span class="fkey-label">F8</span><span class="fkey-text">Sangria</span></button>
         <button class="fkey" data-key="F9"><span class="fkey-label">F9</span><span class="fkey-text">Suprimento</span></button>
         <button class="fkey" data-key="F10"><span class="fkey-label">F10</span><span class="fkey-text">NFCe</span></button>
@@ -551,6 +551,44 @@
             <tbody id="search-cliente-tbody"></tbody>
           </table>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== MODAL PEDIDOS DO ERP EM ORCAMENTO (F7) ===== -->
+  <div id="modal-pedidos" class="modal hidden">
+    <div class="modal-content modal-lg">
+      <div class="modal-header">
+        <h2>Pedidos em Or&ccedil;amento</h2>
+        <button class="btn-close" data-close-modal="modal-pedidos">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="search-bar pedidos-busca">
+          <input type="text" id="search-pedido" placeholder="N&uacute;mero do pedido ou nome do cliente" maxlength="60" autocomplete="off">
+          <select id="pedido-dias" title="Per&iacute;odo (o n&uacute;mero do pedido procura em qualquer data)">
+            <option value="0">Hoje</option>
+            <option value="7">7 dias</option>
+            <option value="30" selected>30 dias</option>
+            <option value="90">90 dias</option>
+            <option value="365">1 ano</option>
+          </select>
+        </div>
+        <div class="search-grid-container">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Pedido</th>
+                <th>Data</th>
+                <th>Cliente</th>
+                <th>Vendedor</th>
+                <th>Origem</th>
+                <th style="text-align:right">Total</th>
+              </tr>
+            </thead>
+            <tbody id="search-pedido-tbody"></tbody>
+          </table>
+        </div>
+        <p id="pedidos-situacao" class="pedidos-situacao"></p>
       </div>
     </div>
   </div>
@@ -1129,7 +1167,7 @@
                 <tr><td><kbd>F4</kbd></td><td>Pagamento</td><td>Abrir a tela de pagamento da venda em andamento.</td></tr>
                 <tr><td><kbd>F5</kbd></td><td>Carga Geral</td><td>Baixar de novo todos os dados do servidor (produtos, preços, clientes). Use com o caixa livre.</td></tr>
                 <tr><td><kbd>F6</kbd></td><td>Cancelar Item</td><td>Cancelar um item da venda pelo número dele.</td></tr>
-                <tr><td><kbd>F7</kbd></td><td>Pré-Venda</td><td>Ainda em desenvolvimento.</td></tr>
+                <tr><td><kbd>F7</kbd></td><td>Pedidos</td><td>Carregar um pedido do ERP que está em orçamento (posição O) para faturar no caixa. Veja <b>Pedidos do ERP</b>.</td></tr>
                 <tr><td><kbd>F8</kbd></td><td>Sangria</td><td>Retirar dinheiro do caixa.</td></tr>
                 <tr><td><kbd>F9</kbd></td><td>Suprimento</td><td>Colocar dinheiro (troco) no caixa.</td></tr>
                 <tr><td><kbd>F10</kbd></td><td>NFCe</td><td>Documentos fiscais e configurações do caixa (TEF, impressora, logotipo).</td></tr>
@@ -1139,6 +1177,20 @@
                 <tr><td><kbd>Alt</kbd>+<kbd>F4</kbd></td><td>Sair</td><td>Encerrar o PDV.</td></tr>
               </tbody>
             </table>
+          </section>
+
+          <section id="aj-pedidos">
+            <h2>Pedidos do ERP</h2>
+            <p>O caixa fatura os pedidos gravados na <b>3185 (Pedido de Venda)</b>, na <b>Venda Assistida</b> ou na 3085 que estão na posição <b>O (orçamento)</b>, e também os orçamentos salvos no próprio PDV. Precisa de conexão com o ERP.</p>
+            <ul>
+              <li>Com o caixa livre, tecle <kbd>F7</kbd>. Procure pelo <b>número do pedido</b> (acha em qualquer data) ou pelo <b>nome do cliente</b>, dentro do período escolhido. <kbd>F5</kbd> atualiza a lista.</li>
+              <li>Escolha com as setas e tecle <kbd>Enter</kbd>: os itens entram na venda com a quantidade e o <b>preço negociado no pedido</b>, e o cliente e o vendedor vêm do pedido. Frete e outras despesas entram como acréscimo; desconto no total do pedido entra como desconto da venda.</li>
+              <li>Daí em diante é uma venda comum: dá para incluir, cancelar item, dar desconto, receber (<kbd>F4</kbd>) e emitir a NFC-e.</li>
+              <li>O pedido carregado fica <b>reservado para este caixa</b>: nos outros aparece como <b>em uso</b>. Cancelar a venda (<kbd>F12</kbd>) devolve o pedido.</li>
+              <li>Depois da venda, o próprio pedido vira a nota no ERP: passa de <b>O</b> para <b>F</b>, com o mesmo número e o mesmo vendedor. Se o pedido for alterado para outra posição no ERP antes disso, a nota sai em outra transação e a observação dela diz o motivo.</li>
+              <li><b>Vão pela 3185</b>: pedido com item bonificado, com ICMS-ST ou IPI, e operação que não é venda.</li>
+              <li><b>Produto que não está neste caixa</b>: faça a carga geral (<kbd>F5</kbd>) e carregue o pedido de novo.</li>
+            </ul>
           </section>
 
           <section id="aj-descontos">
@@ -1318,6 +1370,7 @@
   <script src="js/pos.js"></script>
   <script src="js/products.js"></script>
   <script src="js/customers.js"></script>
+  <script src="js/pedidos.js"></script>
   <script src="js/qrcode.js"></script>
   <script src="js/payment.js"></script>
   <script src="js/tefinterativo.js"></script>

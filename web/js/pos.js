@@ -135,7 +135,7 @@ const POS = {
       'F4': () => this.abrirPagamento(),
       'F5': () => this.forcarCargaGeral(),
       'F6': () => this.cancelarItem(),
-      'F7': () => this.abrirPreVenda(),
+      'F7': () => Pedidos.open(),
       'F8': () => this.solicitarSangria(),
       'F9': () => this.solicitarSuprimento(),
       'F10': () => NFCePanel.open(),
@@ -648,9 +648,16 @@ const POS = {
     Modal.open('modal-comprovante');
   },
 
-  async abrirPreVenda() {
-    // Placeholder - sera expandido
-    Toast.info('Pre-venda: funcionalidade em desenvolvimento');
+  // Venda aberta pelo Delphi a partir de um pedido do ERP (Pedidos.onCarregado)
+  async abrirVendaDePedido(d) {
+    this.cupomId = d.cupomId;
+    this.numCupom = d.numCupom;
+    this.setEstado('registrando');
+    this._setQuantidadePendente(1);
+    await this.recarregarItens();
+    await this.atualizarResumo();
+    Customers.exibirCliente(d);
+    this.voltarBarcode();
   },
 
   async solicitarFechamento() {

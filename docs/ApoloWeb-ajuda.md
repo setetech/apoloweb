@@ -6,7 +6,7 @@ sistema: "Colosso ERP"
 tipo: "manual do usuário (aba Ajuda / F1)"
 idioma: "pt-BR"
 fonte: "ApoloWeb/web/index.html (aba Ajuda)"
-gerado_em: "2026-11-24"
+gerado_em: "2026-12-12"
 ---
 
 <!-- Gerado pela skill colosso-ajuda-rag a partir da aba Ajuda da ApoloWeb. Não edite à mão: altere a ajuda da rotina e gere de novo. -->
@@ -58,7 +58,7 @@ O ApoloWeb é a frente de caixa (PDV) da loja: registra os itens, recebe o pagam
 | `F4` | Pagamento | Abrir a tela de pagamento da venda em andamento. |
 | `F5` | Carga Geral | Baixar de novo todos os dados do servidor (produtos, preços, clientes). Use com o caixa livre. |
 | `F6` | Cancelar Item | Cancelar um item da venda pelo número dele. |
-| `F7` | Pré-Venda | Ainda em desenvolvimento. |
+| `F7` | Pedidos | Carregar um pedido do ERP que está em orçamento (posição O) para faturar no caixa. Veja **Pedidos do ERP**. |
 | `F8` | Sangria | Retirar dinheiro do caixa. |
 | `F9` | Suprimento | Colocar dinheiro (troco) no caixa. |
 | `F10` | NFCe | Documentos fiscais e configurações do caixa (TEF, impressora, logotipo). |
@@ -66,6 +66,18 @@ O ApoloWeb é a frente de caixa (PDV) da loja: registra os itens, recebe o pagam
 | `F12` | Cancelar Venda | Cancelar a venda inteira. |
 | `Esc` | Voltar | Fecha a janela aberta e devolve o cursor ao campo do código de barras. |
 | `Alt`+`F4` | Sair | Encerrar o PDV. |
+
+## Pedidos do ERP
+
+O caixa fatura os pedidos gravados na **3185 (Pedido de Venda)**, na **Venda Assistida** ou na 3085 que estão na posição **O (orçamento)**, e também os orçamentos salvos no próprio PDV. Precisa de conexão com o ERP.
+
+- Com o caixa livre, tecle `F7`. Procure pelo **número do pedido** (acha em qualquer data) ou pelo **nome do cliente**, dentro do período escolhido. `F5` atualiza a lista.
+- Escolha com as setas e tecle `Enter`: os itens entram na venda com a quantidade e o **preço negociado no pedido**, e o cliente e o vendedor vêm do pedido. Frete e outras despesas entram como acréscimo; desconto no total do pedido entra como desconto da venda.
+- Daí em diante é uma venda comum: dá para incluir, cancelar item, dar desconto, receber (`F4`) e emitir a NFC-e.
+- O pedido carregado fica **reservado para este caixa**: nos outros aparece como **em uso**. Cancelar a venda (`F12`) devolve o pedido.
+- Depois da venda, o próprio pedido vira a nota no ERP: passa de **O** para **F**, com o mesmo número e o mesmo vendedor. Se o pedido for alterado para outra posição no ERP antes disso, a nota sai em outra transação e a observação dela diz o motivo.
+- **Vão pela 3185**: pedido com item bonificado, com ICMS-ST ou IPI, e operação que não é venda.
+- **Produto que não está neste caixa**: faça a carga geral (`F5`) e carregue o pedido de novo.
 
 ## Descontos e cancelamentos
 

@@ -74,6 +74,16 @@ const Customers = {
     badge.classList.add('hidden');
   },
 
+  // Cliente que veio pronto na venda (pedido do ERP); pode nao ter CPF/CNPJ
+  exibirCliente(dados) {
+    if (!dados.nome) return;
+    this._consumidorAtual = { encontrado: true, codcli: dados.codcli, nome: dados.nome, cpfCnpj: dados.cpfCnpj || '' };
+    const badge = document.getElementById('pos-cliente-info');
+    const doc = this._formatarCpfCnpj(dados.cpfCnpj);
+    badge.textContent = dados.nome + (doc ? ' - ' + doc : '');
+    badge.classList.remove('hidden');
+  },
+
   // Exibe o consumidor identificado no header do PDV
   _exibirConsumidorNoPDV(dados) {
     this._consumidorAtual = dados;
