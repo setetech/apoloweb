@@ -4,7 +4,7 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.IniFiles,System.UITypes, Uni, UniProvider, SQLiteUniProvider, OracleUniProvider,
-  ACBrBase, ACBrDFe, ACBrDFeSSL,ACBrNFe, ACBrBAL, ACBrLCB, pcnConversao, pcnConversaoNFe,DBAccess,ACBrDFeReport,uSQLiteDB,
+  ACBrBase, ACBrDFe, ACBrDFeSSL,ACBrNFe, ACBrBAL, ACBrLCB, ACBrDFe.Conversao, ACBrNFe.Conversao,DBAccess,ACBrDFeReport,uSQLiteDB,
   uConstantesWeb, uTypesApoloWeb, uTEF, Data.DB, ACBrDFeDANFeReport, ACBrNFeDANFEClass, ACBrNFCeDANFeFPDF,
   ACBrPosPrinter, ACBrNFeDANFeESCPOS;
 

@@ -13,6 +13,11 @@ const MEIOS_PAGAMENTO = {
   '99': 'POS'
 };
 
+// Limite de um pagamento (cada forma/linha registrada): o valor tem que ser
+// MENOR que ele - 100.000,00 ja e recusado, o maior aceito e 99.999,99.
+// Espelha VALOR_LIMITE_PAGAMENTO do uConstantesWeb.pas, que o Delphi confere.
+const VALOR_LIMITE_PAGAMENTO = 100000;
+
 const Payment = {
   _tefHabilitado: false,
   _bandeirasCarregadas: false,
@@ -50,6 +55,12 @@ const Payment = {
     this._bindButtons();
     this._registerKeyboard();
     this._configurarTEF();
+
+    // Limite de valor nos campos de valor do modal (a mascara barra a
+    // digitacao/colagem que chegue nele; registrarPagamento confere de novo)
+    document.querySelectorAll('#modal-pagamento .input-currency').forEach(inp => {
+      inp.dataset.limite = VALOR_LIMITE_PAGAMENTO;
+    });
 
     // Recriar os campos de vencimento quando trocar o plano de pagamento
     const selPlano = document.getElementById('pay-cobranca-plano');
@@ -171,6 +182,7 @@ const Payment = {
       inpValor.type = 'text';
       inpValor.id = 'pay-cobranca-valor-' + (i + 1);
       inpValor.className = 'input-currency';
+      inpValor.dataset.limite = VALOR_LIMITE_PAGAMENTO;
       inpValor.value = this._formatarValorInput(valores[i]);
       Utils.applyCurrencyMask(inpValor);
       divValor.appendChild(labValor);
@@ -566,6 +578,7 @@ const Payment = {
       Toast.warning('Informe um valor valido');
       return;
     }
+    if (this._valorAcimaDoLimite(valor)) return;
 
     // Deixar a aba TEF ativa e coerente com o que foi disparado: e' nela que
     // fica o spinner "Aguardando resposta do TEF" e e' para la que o operador
@@ -736,6 +749,10 @@ const Payment = {
               if (inpValor) inpValor.focus();
               return;
             }
+            if (this._valorAcimaDoLimite(valorParcela)) {
+              if (inpValor) inpValor.focus();
+              return;
+            }
             somaParcelas += valorParcela;
             parcelas.push({ dtvenc: venc, valor: valorParcela });
           }
@@ -792,6 +809,8 @@ const Payment = {
       Toast.warning('Informe um valor valido');
       return;
     }
+    // Antes do QR do PIX: acima do limite nem gera a cobranca
+    if (this._valorAcimaDoLimite(dados.valor)) return;
 
     if (!this._validarPanel(panelId)) return;
 
@@ -842,6 +861,16 @@ const Payment = {
   },
 
   // ========== VALIDACAO ==========
+
+  // true (e avisa) quando o valor e igual ou maior que VALOR_LIMITE_PAGAMENTO.
+  // Comparado em centavos: 99.999,99 vindo de conta (rateio) nao pode virar
+  // 99999,9900001 nem 100.000,00 virar 99999,999999.
+  _valorAcimaDoLimite(valor) {
+    if (Math.round(valor * 100) < Math.round(VALOR_LIMITE_PAGAMENTO * 100)) return false;
+    Toast.warning('O valor do pagamento deve ser menor que ' +
+      Utils.formatCurrency(VALOR_LIMITE_PAGAMENTO));
+    return true;
+  },
 
   // Retorna false (e avisa/foca o campo) quando falta informacao obrigatoria
   _validarPanel(panelId) {
@@ -907,6 +936,7 @@ const Payment = {
     // Enter/F8 na aba TEF com a transacao no ar: nao disparar outra por cima
     // (e o erro do Delphi nao pode esconder o spinner da que esta correndo)
     if (this._tefAguardando) return;
+    if (this._valorAcimaDoLimite(valor)) return;
 
     // Guardados para rotular o QR e decidir o texto da espera: o push do
     // Delphi so traz o payload, nao repete tipo nem valor

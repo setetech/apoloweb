@@ -333,13 +333,13 @@ const Bridge = {
     return this.call('buscarVendedor', { matricula });
   },
 
-  // Pre-venda
-  async listarPreVendas() {
-    return this.call('listarPreVendas', {});
+  // Pedidos do ERP em orcamento: so disparam; o resultado chega por push
+  async listarPedidosERP(filtro, dias, seq) {
+    return this.send('listarPedidosERP', { filtro, dias, seq });
   },
 
-  async importarPreVenda(numtrans) {
-    return this.call('importarPreVenda', { numtrans });
+  async carregarPedidoERP(numtrans) {
+    return this.call('carregarPedidoERP', { numtrans });
   },
 
   // TEF

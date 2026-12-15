@@ -64,6 +64,14 @@ type
     // Preenche a chavenfe na msapolo_venda depois que a NFCe e' autorizada:
     // a venda sobe antes de a nota existir, e sem isso a MSNF sai sem numero
     procedure AtualizarChavesNoOracle(AConn: TUniConnection);
+    procedure VincularPedidoDaVenda(AConn: TUniConnection; ACupom: TUniQuery;
+      ANumTransVenda: Int64);
+    // Orcamento (codoper 'O') vira pedido no ERP logo apos subir, sem esperar
+    // o job MSAPOLO_JOB_GERAR_NF (5 min): o operador ja o acha na F7
+    procedure GerarPedidoDoOrcamento(AConn: TUniConnection; ACupomId: Integer;
+      ANumTransVenda: Int64);
+    // Devolve no ERP os pedidos (F7) das vendas canceladas antes do envio
+    procedure LiberarPedidosCancelados(AConn: TUniConnection);
     procedure EnviarDocEletronicosPendentes(AConn: TUniConnection);
     procedure EnviarNumerarioPendente(AConn: TUniConnection);
     function CodCobERP(const ACodCobPdv: string; ACodTipoTransacao: Integer): string;
@@ -131,7 +139,7 @@ type
 implementation
 
 uses
-  ACBrDFeSSL, uDocEletronicoNF, uCancelamentoNF;
+  ACBrDFeSSL, uDocEletronicoNF, uCancelamentoNF, uPedidosERP;
 
 const
   // Sem o carimbo data_atualizacao_servidor nao ha como saber se algo mudou;
@@ -2169,6 +2177,8 @@ begin
           LInsert.Free;
         end;
 
+        VincularPedidoDaVenda(AConn, LCupom, LNumTrans);
+
         AConn.Commit;
       except
         AConn.Rollback;
@@ -2202,6 +2212,10 @@ begin
           SyncLog('UPLOAD venda cupom=%d: espelho da numeracao falhou - [%s] %s',
             [ACupomId, E.ClassName, E.Message]);
       end;
+
+      // Orcamento: pedido no ERP ja agora (falhando, o job gera depois)
+      if LCupom.FieldByName('codoper').AsString = 'O' then
+        GerarPedidoDoOrcamento(AConn, ACupomId, LNumTrans);
     finally
       LCupom.Free;
     end;
@@ -2228,6 +2242,84 @@ begin
           [ACupomId, LSw.ElapsedMilliseconds, E.Message]);
     end;
   end;
+end;
+
+{ Orcamento recem-enviado vira pedido no ERP ja, pela mesma MSAPOLO_GERAR_NF
+  que o job chama a cada 5 minutos: sem isso o operador salvava o orcamento e
+  nao o achava na F7 (nem a retaguarda) ate a proxima rodada.
+  A procedure trava a venda (FOR UPDATE) e e' idempotente: se o job pegar a
+  mesma venda ao mesmo tempo, quem chega depois espera e devolve "ja
+  processada". Ela nao commita e desfaz sozinha o que gravou quando recusa;
+  o commit e' daqui, junto com a linha do msapolo_gerar_nf_log (a mesma que o
+  job grava). Qualquer falha so vai para o log: o orcamento ja esta no Oracle
+  e o job gera o pedido na rodada seguinte. }
+procedure TSincronizador.GerarPedidoDoOrcamento(AConn: TUniConnection;
+  ACupomId: Integer; ANumTransVenda: Int64);
+var
+  LQry: TUniQuery;
+  LSw: TStopwatch;
+  LNumTransErp: Int64;
+  LRetorno: string;
+begin
+  if (ANumTransVenda <= 0) or not AConn.Connected then Exit;
+  LSw := TStopwatch.StartNew;
+  LQry := TUniQuery.Create(nil);
+  try
+    LQry.Connection := AConn;
+    LQry.SQL.Text :=
+      'DECLARE ' +
+      '  v_nt  NUMBER := :nt; ' +
+      '  v_erp NUMBER; ' +
+      '  v_ret VARCHAR2(4000); ' +
+      'BEGIN ' +
+      '  MSAPOLO_GERAR_NF(p_numtrans_pdv => v_nt, p_numtrans_erp => v_erp, ' +
+      '                   p_retorno => v_ret); ' +
+      '  BEGIN ' +
+      '    INSERT INTO msapolo_gerar_nf_log (numtrans_pdv, numtrans_erp, retorno) ' +
+      '      VALUES (v_nt, v_erp, SUBSTR(''PDV: '' || v_ret, 1, 4000)); ' +
+      '  EXCEPTION WHEN OTHERS THEN NULL; ' +   // base sem a tabela de log
+      '  END; ' +
+      '  :erp := v_erp; ' +
+      '  :ret := v_ret; ' +
+      'END;';
+    LQry.ParamByName('nt').DataType := ftLargeint;
+    LQry.ParamByName('nt').AsLargeInt := ANumTransVenda;
+    LQry.ParamByName('erp').DataType := ftFloat;
+    LQry.ParamByName('erp').ParamType := ptOutput;
+    LQry.ParamByName('ret').DataType := ftString;
+    LQry.ParamByName('ret').Size := 4000;
+    LQry.ParamByName('ret').ParamType := ptOutput;
+
+    if not AConn.InTransaction then
+      AConn.StartTransaction;
+    try
+      LQry.Execute;
+      AConn.Commit;
+    except
+      AConn.Rollback;
+      raise;
+    end;
+
+    if LQry.ParamByName('erp').IsNull then
+      LNumTransErp := 0
+    else
+      LNumTransErp := Round(LQry.ParamByName('erp').AsFloat);
+    LRetorno := LQry.ParamByName('ret').AsString;
+
+    if LNumTransErp > 0 then
+      SyncLog('ORCAMENTO cupom=%d numtrans=%d: pedido gerado no ERP ' +
+        '(numtrans ERP %d) em %d ms - %s',
+        [ACupomId, ANumTransVenda, LNumTransErp, LSw.ElapsedMilliseconds, LRetorno])
+    else
+      SyncLog('ORCAMENTO cupom=%d numtrans=%d: pedido nao gerado agora ' +
+        '(o job tenta de novo) - %s', [ACupomId, ANumTransVenda, LRetorno]);
+  except
+    on E: Exception do
+      SyncLog('ORCAMENTO cupom=%d numtrans=%d: falha ao gerar o pedido ' +
+        '(o job tenta de novo) - [%s] %s',
+        [ACupomId, ANumTransVenda, E.ClassName, E.Message]);
+  end;
+  LQry.Free;
 end;
 
 { Leva a chave da NFCe ate a msapolo_venda.
@@ -2584,6 +2676,82 @@ begin
   end;
 end;
 
+{ Venda que veio de um pedido do ERP (F7): amarra as duas na mesma transacao do
+  envio, para a MSAPOLO_GERAR_NF faturar o proprio pedido. Reserva perdida nao
+  segura a venda - a NFC-e ja saiu e a nota nasce em transacao propria. }
+procedure TSincronizador.VincularPedidoDaVenda(AConn: TUniConnection;
+  ACupom: TUniQuery; ANumTransVenda: Int64);
+var
+  LQ: TUniQuery;
+begin
+  if ACupom.FieldByName('codoper').AsString <> 'V' then Exit;
+
+  LQ := FSQLite.ExecutarSelect('SELECT numtrans FROM cupom_pedido WHERE cupom_id = ' +
+    ACupom.FieldByName('id').AsString);
+  try
+    if LQ.IsEmpty then Exit;
+    try
+      VincularVendaAoPedidoERP(AConn, ACupom.FieldByName('codfilial').AsString,
+        ACupom.FieldByName('numcaixa').AsInteger,
+        ACupom.FieldByName('codoperador').AsInteger,
+        ACupom.FieldByName('numcupom').AsInteger,
+        LQ.FieldByName('numtrans').AsLargeInt, ANumTransVenda);
+      SyncLog('UPLOAD venda cupom=%s: pedido do ERP %s vinculado',
+        [ACupom.FieldByName('id').AsString, LQ.FieldByName('numtrans').AsString]);
+    except
+      on E: Exception do
+      begin
+        // Reserva de outro caixa ou tabela removida: sobe sem o vinculo.
+        // Qualquer outro erro (link, trava) desfaz o envio e tenta de novo
+        if not (E is EPedidoERP) and (Pos('ORA-00942', E.Message) = 0) then
+          raise;
+        SyncLog('UPLOAD venda cupom=%s: pedido do ERP %s SEM vinculo - %s',
+          [ACupom.FieldByName('id').AsString, LQ.FieldByName('numtrans').AsString,
+          E.Message]);
+      end;
+    end;
+  finally
+    LQ.Free;
+  end;
+end;
+
+procedure TSincronizador.LiberarPedidosCancelados(AConn: TUniConnection);
+var
+  LQ: TUniQuery;
+begin
+  LQ := FSQLite.ExecutarSelect(
+    'SELECT p.cupom_id, p.numtrans, p.codfilial, p.numcaixa, ' +
+    // Pedido carregado de novo neste caixa: a reserva agora e' do outro cupom
+    '(SELECT COUNT(*) FROM cupom_pedido o JOIN cupons x ON x.id = o.cupom_id ' +
+    ' WHERE o.numtrans = p.numtrans AND o.cupom_id > p.cupom_id) AS retomado ' +
+    'FROM cupom_pedido p JOIN cupons c ON c.id = p.cupom_id ' +
+    'WHERE p.liberado = 0 AND c.codoper = ''C''');
+  try
+    while not LQ.Eof do
+    begin
+      try
+        if LQ.FieldByName('retomado').AsInteger = 0 then
+        begin
+          LiberarPedidoERP(AConn, LQ.FieldByName('codfilial').AsString,
+            LQ.FieldByName('numcaixa').AsInteger, LQ.FieldByName('numtrans').AsLargeInt);
+          SyncLog('PEDIDO ERP %s: devolvido (venda cancelada, cupom=%s)',
+            [LQ.FieldByName('numtrans').AsString, LQ.FieldByName('cupom_id').AsString]);
+        end;
+        FSQLite.ExecutarSQL('UPDATE cupom_pedido SET liberado = 1 WHERE cupom_id = ' +
+          LQ.FieldByName('cupom_id').AsString);
+      except
+        // Fica para o proximo ciclo
+        on E: Exception do
+          SyncLog('PEDIDO ERP %s: devolucao - [%s] %s',
+            [LQ.FieldByName('numtrans').AsString, E.ClassName, E.Message]);
+      end;
+      LQ.Next;
+    end;
+  finally
+    LQ.Free;
+  end;
+end;
+
 procedure TSincronizador.AtualizarChavesNoOracle(AConn: TUniConnection);
 const
   MAX_POR_CICLO = 200;
@@ -2723,6 +2891,7 @@ begin
     AtualizarChavesNoOracle(AConn);
     UploadCancelamentos(AConn);
     CancelarNotasNoErp(AConn);
+    LiberarPedidosCancelados(AConn);
     EnviarDocEletronicosPendentes(AConn);
     EnviarNumerarioPendente(AConn);
 

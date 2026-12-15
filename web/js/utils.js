@@ -52,13 +52,32 @@ const Utils = {
     return Date.now().toString(36) + Math.random().toString(36).substr(2);
   },
 
-  // Mascara de moeda no input
+  // Mascara de moeda no input.
+  // data-limite (opcional): o valor tem que ficar ABAIXO dele (o proprio limite
+  // tambem e recusado). Digitacao ou colagem que chegue nele e desfeita e o
+  // campo volta ao que tinha antes, com aviso. O valor anterior e
+  // guardado no beforeinput porque o campo tambem e limpo/preenchido por codigo
+  // (sem evento), o que deixaria velho um valor guardado no input anterior.
   applyCurrencyMask(input) {
+    let anterior = input.value;
+    input.addEventListener('beforeinput', function () {
+      anterior = this.value;
+    });
+
     input.addEventListener('input', function (e) {
       if (this.dataset.masked === '0') return;
       let value = e.target.value.replace(/\D/g, '');
       value = (parseInt(value) / 100).toFixed(2);
       if (isNaN(value) || value === 'NaN') value = '0.00';
+
+      const limite = parseFloat(this.dataset.limite);
+      if (limite > 0 && parseFloat(value) >= limite) {
+        e.target.value = anterior;
+        if (typeof Toast !== 'undefined') {
+          Toast.warning('O valor deve ser menor que ' + Utils.formatCurrency(limite));
+        }
+        return;
+      }
       e.target.value = value.replace('.', ',');
     });
 

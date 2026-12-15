@@ -8,7 +8,8 @@ uses
   System.Math, System.StrUtils, System.IOUtils, System.NetEncoding,
   Winapi.ShellAPI, Winapi.Windows,
   Uni, uSQLiteDB, uConstantesWeb, uTypesApoloWeb, uTEF, Data.DB,WinSpool, Printers,
-  uContingencia, uSyncLog, uTEFLog, uPixCD, uTEFCliSiTef, uAtualizacao;
+  uContingencia, uSyncLog, uTEFLog, uPixCD, uTEFCliSiTef, uAtualizacao,
+  uPedidosERP;
 
 
 type
@@ -62,6 +63,7 @@ type
     FOnRegerarNFCe: TOnRegerarNFCeEvent;
     FOnUploadVenda: TOnUploadVendaEvent;
     FOnSincronizar: TOnSincronizarEvent;
+    FOnEnviarPendentes: TOnSincronizarEvent;
     FOnForcarSincronizacao: TOnSincronizarEvent;
     FOnFecharApp: TNotifyEvent;
     FOnEnviarParaJS: TProc<string, string>;
@@ -83,6 +85,9 @@ type
     // esperando o "Instalar e Reiniciar". So a thread principal escreve.
     FAtualizacaoBaixando: Boolean;
     FAtualizacaoExe: string;
+
+    // Pedido do ERP sendo reservado em thread (F7). So a thread principal usa.
+    FCarregandoPedido: Boolean;
     function DoObterConfigTEF(const AData: string): string;
     function DoIniciarPagamentoTEF(const AData: string): string;
     function DoCancelarTEF(const AData: string): string;
@@ -227,6 +232,17 @@ type
     function DoListarPreVendas(const AData: string): string;
     function DoImportarPreVenda(const AData: string): string;
 
+    // Pedidos do ERP em orcamento (F7, uPedidosERP). As consultas ao Oracle
+    // rodam em thread; o resultado chega por 'pedidosERP' / 'pedidoCarregado'
+    function DoListarPedidosERP(const AData: string): string;
+    function DoCarregarPedidoERP(const AData: string): string;
+    function MotivoPedidoNaoEntra(const APedido: TPedidoERP): string;
+    function RegistrarPedidoNaVenda(const APedido: TPedidoERP;
+      const ACodFilial: string; ANumCaixa: Integer): TJSONObject;
+    function NumPedidoDoCupom(ACupomId: Integer): Int64;
+    procedure AvisarVendaCancelada(ACupomId: Integer);
+    function AdicionarItem(AJson: TJSONObject; AItemDePedido: Boolean): string;
+
     // Utilidades internas
     function CriarRespostaSucesso(const AMensagem: string; ADados: TJSONValue = nil): string;
     function CriarRespostaErro(const AMensagem: string): string;
@@ -261,6 +277,8 @@ type
     property OnRetransmitir: TOnRetransmitirEvent read FOnRetransmitir write FOnRetransmitir;
     property OnRegerarNFCe: TOnRegerarNFCeEvent read FOnRegerarNFCe write FOnRegerarNFCe;
     property OnUploadVenda: TOnUploadVendaEvent read FOnUploadVenda write FOnUploadVenda;
+    // Ciclo de pendentes na fila de upload (devolve a reserva do pedido)
+    property OnEnviarPendentes: TOnSincronizarEvent read FOnEnviarPendentes write FOnEnviarPendentes;
     property OnSincronizar: TOnSincronizarEvent read FOnSincronizar write FOnSincronizar;
     property OnForcarSincronizacao: TOnSincronizarEvent read FOnForcarSincronizacao write FOnForcarSincronizacao;
     property OnFecharApp: TNotifyEvent read FOnFecharApp write FOnFecharApp;
@@ -278,6 +296,21 @@ implementation
 uses
   System.Generics.Collections,
   uDmApoloWeb;  // logotipo do DANFCe (ACBrNFeDANFCe)
+
+// Mensagem de erro quando o valor e igual ou maior que VALOR_LIMITE_PAGAMENTO,
+// ou '' se estiver abaixo dele. Comparado em centavos (o JSON traz Double).
+function ErroValorLimitePagamento(AValor: Double): string;
+var
+  LFmt: TFormatSettings;
+begin
+  Result := '';
+  if Round(AValor * 100) < Round(VALOR_LIMITE_PAGAMENTO * 100) then Exit;
+  LFmt := TFormatSettings.Create;
+  LFmt.DecimalSeparator := ',';
+  LFmt.ThousandSeparator := '.';
+  Result := 'O valor do pagamento deve ser menor que R$ ' +
+    FormatFloat('#,##0.00', VALOR_LIMITE_PAGAMENTO, LFmt);
+end;
 
 { TApoloBridge }
 
@@ -588,6 +621,9 @@ begin
     // Pre-venda
     else if AAction = 'listarPreVendas' then Result := DoListarPreVendas(AData)
     else if AAction = 'importarPreVenda' then Result := DoImportarPreVenda(AData)
+    // Pedidos do ERP em orcamento
+    else if AAction = 'listarPedidosERP' then Result := DoListarPedidosERP(AData)
+    else if AAction = 'carregarPedidoERP' then Result := DoCarregarPedidoERP(AData)
     // TEF
     else if AAction = 'obterConfigTEF' then Result := DoObterConfigTEF(AData)
     else if AAction = 'iniciarPagamentoTEF' then Result := DoIniciarPagamentoTEF(AData)
@@ -1205,6 +1241,7 @@ begin
         'obscancel = ''Cancelado automaticamente - venda interrompida'' WHERE id = ' +
         IntToStr(FCupomAtualId)
       );
+      AvisarVendaCancelada(FCupomAtualId);
     end;
     FEstadoCaixa := ecLivre;
     FSQLite.SalvarEstado(KEY_ESTADO, IntToStr(Ord(FEstadoCaixa)));
@@ -1257,6 +1294,21 @@ end;
 function TApoloBridge.DoAdicionarItem(const AData: string): string;
 var
   LJson: TJSONObject;
+begin
+  LJson := TJSONObject.ParseJSONValue(AData) as TJSONObject;
+  if LJson = nil then Exit(CriarRespostaErro('Dados invalidos'));
+  try
+    Result := AdicionarItem(LJson, False);
+  finally
+    LJson.Free;
+  end;
+end;
+
+// AItemDePedido: item de pedido do ERP (F7). Quantidade, preco de tabela e
+// QTUNIT sao os que o ERP ja aceitou, inclusive fracao em unidade que nao e'
+// KG nem metro.
+function TApoloBridge.AdicionarItem(AJson: TJSONObject; AItemDePedido: Boolean): string;
+var
   LCodProd: Int64;
   LQtde, LPrecoUnit, LValorBruto, LValorTotal, LDesconto, LMaxPerDesc,
     LQtUnit, LPTabela: Double;
@@ -1270,179 +1322,181 @@ begin
   if FEstadoCaixa <> ecRegistrando then
     Exit(CriarRespostaErro('Nao esta no modo de registro de itens'));
 
-  LJson := TJSONObject.ParseJSONValue(AData) as TJSONObject;
-  if LJson = nil then Exit(CriarRespostaErro('Dados invalidos'));
+  LCodProd := AJson.GetValue<Int64>('codprod', 0);
+  LQtde := AJson.GetValue<Double>('quantidade', 1);
 
+  if LCodProd = 0 then
+    Exit(CriarRespostaErro('Codigo do produto invalido'));
+  if LQtde <= 0 then
+    Exit(CriarRespostaErro('Quantidade invalida'));
+
+  // Buscar produto
+  LQuery := FSQLite.ExecutarSelect(
+    'SELECT * FROM produtos WHERE codprod = ' + IntToStr(LCodProd)
+  );
   try
-    LCodProd := LJson.GetValue<Int64>('codprod', 0);
-    LQtde := LJson.GetValue<Double>('quantidade', 1);
+    if LQuery.IsEmpty then
+      Exit(CriarRespostaErro('Produto nao encontrado'));
 
-    if LCodProd = 0 then
-      Exit(CriarRespostaErro('Codigo do produto invalido'));
-    if LQtde <= 0 then
-      Exit(CriarRespostaErro('Quantidade invalida'));
+    LDescricao := LQuery.FieldByName('descricao').AsString;
+    LUnidade := LQuery.FieldByName('unidade').AsString;
+    LCodBarra := LQuery.FieldByName('codbarra').AsString;
 
-    // Buscar produto
-    LQuery := FSQLite.ExecutarSelect(
-      'SELECT * FROM produtos WHERE codprod = ' + IntToStr(LCodProd)
-    );
-    try
-      if LQuery.IsEmpty then
-        Exit(CriarRespostaErro('Produto nao encontrado'));
-
-      LDescricao := LQuery.FieldByName('descricao').AsString;
-      LUnidade := LQuery.FieldByName('unidade').AsString;
-      LCodBarra := LQuery.FieldByName('codbarra').AsString;
-
-      // Dados da embalagem bipada: o mesmo codprod pode ter unidade,
-      // descricao, qtunit e preco proprios por codigo de barras (ex: UN
-      // pelo EAN da embalagem e KG pelo codigo avulso)
-      LEmb := ObterEmbalagem(LCodProd, LJson.GetValue<string>('codbarra', ''));
-      if LEmb.Encontrada then
-      begin
-        LCodBarra := LEmb.CodBarra;
-        if LEmb.Unidade <> '' then
-          LUnidade := LEmb.Unidade;
-        if LEmb.Descricao <> '' then
-          LDescricao := LEmb.Descricao;
-      end;
-
-      // Quantidade fracionada so e permitida para unidades KG ou metro
-      if (Frac(LQtde) <> 0) and
-         (UpperCase(Trim(LUnidade)) <> 'KG') and
-         (UpperCase(Trim(LUnidade)) <> 'MT') and
-         (UpperCase(Trim(LUnidade)) <> 'M') then
-        Exit(CriarRespostaErro('Produto com unidade "' + Trim(LUnidade) +
-          '" nao permite quantidade fracionada'));
-
-      // Preco: da embalagem bipada quando existir; senao, linha principal
-      if LEmb.Encontrada and (LEmb.PVenda > 0) then
-      begin
-        LPTabela := LEmb.PVenda;
-        LEmOferta := (LEmb.POferta > 0) and
-          (LEmb.DtFimOferta >= FormatDateTime('yyyy-mm-dd', Now));
-        LPrecoUnit := LPTabela;
-        if LEmOferta then
-          LPrecoUnit := LEmb.POferta;
-      end
-      else
-      begin
-        LPTabela := LQuery.FieldByName('pvenda').AsFloat;
-        LEmOferta := (LQuery.FieldByName('poferta').AsFloat > 0) and
-          (LQuery.FieldByName('dtfimoferta').AsString >= FormatDateTime('yyyy-mm-dd', Now));
-        LPrecoUnit := LPTabela;
-        if LEmOferta then
-          LPrecoUnit := LQuery.FieldByName('poferta').AsFloat;
-      end;
-
-      // Preco manual
-      if LJson.GetValue<Double>('precoManual', 0) > 0 then
-        LPrecoUnit := LJson.GetValue<Double>('precoManual', 0);
-
-      // Etiqueta de balanca (EAN-13 prefixo 2): o codigo traz o PRECO pesado,
-      // nao a quantidade. A quantidade e o preco da etiqueta dividido pelo
-      // preco vigente (tabela ou oferta), com 3 casas: 0,73 / 13,00 = 0,056
-      if (LJson.GetValue<Double>('precoEtiqueta', 0) > 0) and (LPrecoUnit > 0) then
-      begin
-        LQtde := RoundTo(LJson.GetValue<Double>('precoEtiqueta', 0) / LPrecoUnit, -3);
-        if LQtde <= 0 then
-          LQtde := 0.001;
-      end;
-
-      // vlprod = valor BRUTO do item (qt * punit). O desconto do item fica em
-      // vldesconto/vldescitem e so' e' abatido no total do cupom e na base dos
-      // impostos - e' a convencao que a NFCe (vProd + vDesc) e o Oracle esperam.
-      LValorBruto := RoundTo(LQtde * LPrecoUnit, -2);
-
-      LDesconto := RoundTo(LJson.GetValue<Double>('desconto', 0), -2);
-      if LDesconto < 0 then LDesconto := 0;
-      if LDesconto > LValorBruto then LDesconto := LValorBruto;
-
-      // Limite de desconto do produto (msapolo_produtos.maxperdesc)
-      LMaxPerDesc := LQuery.FieldByName('maxperdesc').AsFloat;
-      if (LDesconto > 0) and (LMaxPerDesc > 0) and
-         (LDesconto > RoundTo(LValorBruto * LMaxPerDesc / 100, -2)) then
-        Exit(CriarRespostaErro(Format(
-          'Desconto acima do limite do produto (%.2f%%)', [LMaxPerDesc])));
-
-      // Valor liquido - base dos impostos
-      LValorTotal := RoundTo(LValorBruto - LDesconto, -2);
-
-      // QTUNIT informativo (quantidade por embalagem do EAN bipado). Nao
-      // altera quantidade nem valor - apenas sobe para a retaguarda no item.
-      LQtUnit := LEmb.QtUnit;
-      if LQtUnit <= 0 then
-        LQtUnit := LQuery.FieldByName('qtunit').AsFloat;
-      if LQtUnit <= 0 then
-        LQtUnit := 1;
-
-      // Proximo sequencial
-      LNumSeq := FSQLite.ExecutarScalar(
-        'SELECT COALESCE(MAX(numseqitem), 0) + 1 FROM cupom_itens WHERE cupom_id = ' +
-        IntToStr(FCupomAtualId)
-      );
-
-      // Inserir item
-      FSQLite.ExecutarSQL(
-        'INSERT INTO cupom_itens (cupom_id, numseqitem, codprod, codbarra, ' +
-        'descricao, unidade, embalagem, qt, punit, vlprod, vldesconto, vldescitem, ' +
-        'ncm, cfop, cest, icms_cst, csosn, aliqicms, pis_cst, cofins_cst, ' +
-        'aliqpis, aliqcofins, valorpis, valorcofins, impleitransparencia, ' +
-        'codvendedor, emoferta, ptabela, prod_origem, codfilial, numcaixa, numserieequip, ' +
-        'qtunit) ' +
-        'VALUES (:p0,:p1,:p2,:p3,:p4,:p5,:p6,:p7,:p8,:p9,:p10,:p11,' +
-        ':p12,:p13,:p14,:p15,:p16,:p17,:p18,:p19,:p20,:p21,:p22,:p23,:p24,' +
-        ':p25,:p26,:p27,:p28,:p29,:p30,:p31,:p32)',
-        [
-          FCupomAtualId, LNumSeq, LCodProd, LCodBarra,
-          LDescricao, LUnidade, LQuery.FieldByName('embalagem').AsString,
-          LQtde, LPrecoUnit, LValorBruto, LDesconto, LDesconto,
-          LQuery.FieldByName('ncm').AsString,
-          LQuery.FieldByName('cfop').AsString,
-          LQuery.FieldByName('cest').AsString,
-          LQuery.FieldByName('icms_cst').AsString,
-          LQuery.FieldByName('csosn').AsString,
-          LQuery.FieldByName('aliqicms').AsFloat,
-          LQuery.FieldByName('pis_cst').AsString,
-          LQuery.FieldByName('cofins_cst').AsString,
-          LQuery.FieldByName('pis_ppis').AsFloat,
-          LQuery.FieldByName('cofins_pcofins').AsFloat,
-          RoundTo(LValorTotal * LQuery.FieldByName('pis_ppis').AsFloat / 100, -2),
-          RoundTo(LValorTotal * LQuery.FieldByName('cofins_pcofins').AsFloat / 100, -2),
-          RoundTo(LValorTotal * LQuery.FieldByName('impleitransparencia').AsFloat / 100, -2),
-          IfThen(LJson.GetValue<Integer>('codvendedor', 0) > 0,
-            LJson.GetValue<Integer>('codvendedor', 0), FMatriculaLogada),
-          IfThen(LEmOferta, 'S', 'N'),
-          LPTabela,
-          LQuery.FieldByName('prod_origem').AsString,
-          FSQLite.ObterEstado(KEY_CODFILIAL, ''),
-          StrToIntDef(FSQLite.ObterEstado(KEY_NUMCAIXA, '1'), 1),
-          FSQLite.ObterEstado(KEY_NUMSERIE, ''),
-          LQtUnit
-        ]
-      );
-
-      AtualizarTotaisCupom(FCupomAtualId);
-
-      LDados := TJSONObject.Create;
-      LDados.AddPair('numSeqItem', TJSONNumber.Create(LNumSeq));
-      LDados.AddPair('codprod', TJSONNumber.Create(LCodProd));
-      LDados.AddPair('descricao', LDescricao);
-      LDados.AddPair('unidade', LUnidade);
-      LDados.AddPair('quantidade', TJSONNumber.Create(LQtde));
-      LDados.AddPair('precoUnit', TJSONNumber.Create(LPrecoUnit));
-      LDados.AddPair('valorBruto', TJSONNumber.Create(LValorBruto));
-      LDados.AddPair('desconto', TJSONNumber.Create(LDesconto));
-      LDados.AddPair('valorTotal', TJSONNumber.Create(LValorTotal));
-      LDados.AddPair('maxPerDesc', TJSONNumber.Create(LMaxPerDesc));
-      LDados.AddPair('totalCupom', TJSONNumber.Create(CalcularTotalCupom(FCupomAtualId)));
-
-      Result := CriarRespostaSucesso('Item adicionado', LDados);
-    finally
-      LQuery.Free;
+    // Dados da embalagem bipada: o mesmo codprod pode ter unidade,
+    // descricao, qtunit e preco proprios por codigo de barras (ex: UN
+    // pelo EAN da embalagem e KG pelo codigo avulso)
+    LEmb := ObterEmbalagem(LCodProd, AJson.GetValue<string>('codbarra', ''));
+    if LEmb.Encontrada then
+    begin
+      LCodBarra := LEmb.CodBarra;
+      if LEmb.Unidade <> '' then
+        LUnidade := LEmb.Unidade;
+      if LEmb.Descricao <> '' then
+        LDescricao := LEmb.Descricao;
     end;
+
+    // Quantidade fracionada so e permitida para unidades KG ou metro
+    if (not AItemDePedido) and (Frac(LQtde) <> 0) and
+       (UpperCase(Trim(LUnidade)) <> 'KG') and
+       (UpperCase(Trim(LUnidade)) <> 'MT') and
+       (UpperCase(Trim(LUnidade)) <> 'M') then
+      Exit(CriarRespostaErro('Produto com unidade "' + Trim(LUnidade) +
+        '" nao permite quantidade fracionada'));
+
+    // Preco: da embalagem bipada quando existir; senao, linha principal
+    if LEmb.Encontrada and (LEmb.PVenda > 0) then
+    begin
+      LPTabela := LEmb.PVenda;
+      LEmOferta := (LEmb.POferta > 0) and
+        (LEmb.DtFimOferta >= FormatDateTime('yyyy-mm-dd', Now));
+      LPrecoUnit := LPTabela;
+      if LEmOferta then
+        LPrecoUnit := LEmb.POferta;
+    end
+    else
+    begin
+      LPTabela := LQuery.FieldByName('pvenda').AsFloat;
+      LEmOferta := (LQuery.FieldByName('poferta').AsFloat > 0) and
+        (LQuery.FieldByName('dtfimoferta').AsString >= FormatDateTime('yyyy-mm-dd', Now));
+      LPrecoUnit := LPTabela;
+      if LEmOferta then
+        LPrecoUnit := LQuery.FieldByName('poferta').AsFloat;
+    end;
+
+    if AItemDePedido then
+    begin
+      LEmOferta := False;
+      if AJson.GetValue<Double>('ptabela', 0) > 0 then
+        LPTabela := AJson.GetValue<Double>('ptabela', 0);
+    end;
+
+    // Preco manual
+    if AJson.GetValue<Double>('precoManual', 0) > 0 then
+      LPrecoUnit := AJson.GetValue<Double>('precoManual', 0);
+
+    // Etiqueta de balanca (EAN-13 prefixo 2): o codigo traz o PRECO pesado,
+    // nao a quantidade. A quantidade e o preco da etiqueta dividido pelo
+    // preco vigente (tabela ou oferta), com 3 casas: 0,73 / 13,00 = 0,056
+    if (AJson.GetValue<Double>('precoEtiqueta', 0) > 0) and (LPrecoUnit > 0) then
+    begin
+      LQtde := RoundTo(AJson.GetValue<Double>('precoEtiqueta', 0) / LPrecoUnit, -3);
+      if LQtde <= 0 then
+        LQtde := 0.001;
+    end;
+
+    // vlprod = valor BRUTO do item (qt * punit). O desconto do item fica em
+    // vldesconto/vldescitem e so' e' abatido no total do cupom e na base dos
+    // impostos - e' a convencao que a NFCe (vProd + vDesc) e o Oracle esperam.
+    LValorBruto := RoundTo(LQtde * LPrecoUnit, -2);
+
+    LDesconto := RoundTo(AJson.GetValue<Double>('desconto', 0), -2);
+    if LDesconto < 0 then LDesconto := 0;
+    if LDesconto > LValorBruto then LDesconto := LValorBruto;
+
+    // Limite de desconto do produto (msapolo_produtos.maxperdesc)
+    LMaxPerDesc := LQuery.FieldByName('maxperdesc').AsFloat;
+    if (LDesconto > 0) and (LMaxPerDesc > 0) and
+       (LDesconto > RoundTo(LValorBruto * LMaxPerDesc / 100, -2)) then
+      Exit(CriarRespostaErro(Format(
+        'Desconto acima do limite do produto (%.2f%%)', [LMaxPerDesc])));
+
+    // Valor liquido - base dos impostos
+    LValorTotal := RoundTo(LValorBruto - LDesconto, -2);
+
+    // QTUNIT informativo (quantidade por embalagem do EAN bipado). Nao
+    // altera quantidade nem valor - apenas sobe para a retaguarda no item.
+    LQtUnit := LEmb.QtUnit;
+    if LQtUnit <= 0 then
+      LQtUnit := LQuery.FieldByName('qtunit').AsFloat;
+    if LQtUnit <= 0 then
+      LQtUnit := 1;
+    if AItemDePedido then
+      LQtUnit := AJson.GetValue<Double>('qtunit', 1);
+
+    // Proximo sequencial
+    LNumSeq := FSQLite.ExecutarScalar(
+      'SELECT COALESCE(MAX(numseqitem), 0) + 1 FROM cupom_itens WHERE cupom_id = ' +
+      IntToStr(FCupomAtualId)
+    );
+
+    // Inserir item
+    FSQLite.ExecutarSQL(
+      'INSERT INTO cupom_itens (cupom_id, numseqitem, codprod, codbarra, ' +
+      'descricao, unidade, embalagem, qt, punit, vlprod, vldesconto, vldescitem, ' +
+      'ncm, cfop, cest, icms_cst, csosn, aliqicms, pis_cst, cofins_cst, ' +
+      'aliqpis, aliqcofins, valorpis, valorcofins, impleitransparencia, ' +
+      'codvendedor, emoferta, ptabela, prod_origem, codfilial, numcaixa, numserieequip, ' +
+      'qtunit) ' +
+      'VALUES (:p0,:p1,:p2,:p3,:p4,:p5,:p6,:p7,:p8,:p9,:p10,:p11,' +
+      ':p12,:p13,:p14,:p15,:p16,:p17,:p18,:p19,:p20,:p21,:p22,:p23,:p24,' +
+      ':p25,:p26,:p27,:p28,:p29,:p30,:p31,:p32)',
+      [
+        FCupomAtualId, LNumSeq, LCodProd, LCodBarra,
+        LDescricao, LUnidade, LQuery.FieldByName('embalagem').AsString,
+        LQtde, LPrecoUnit, LValorBruto, LDesconto, LDesconto,
+        LQuery.FieldByName('ncm').AsString,
+        LQuery.FieldByName('cfop').AsString,
+        LQuery.FieldByName('cest').AsString,
+        LQuery.FieldByName('icms_cst').AsString,
+        LQuery.FieldByName('csosn').AsString,
+        LQuery.FieldByName('aliqicms').AsFloat,
+        LQuery.FieldByName('pis_cst').AsString,
+        LQuery.FieldByName('cofins_cst').AsString,
+        LQuery.FieldByName('pis_ppis').AsFloat,
+        LQuery.FieldByName('cofins_pcofins').AsFloat,
+        RoundTo(LValorTotal * LQuery.FieldByName('pis_ppis').AsFloat / 100, -2),
+        RoundTo(LValorTotal * LQuery.FieldByName('cofins_pcofins').AsFloat / 100, -2),
+        RoundTo(LValorTotal * LQuery.FieldByName('impleitransparencia').AsFloat / 100, -2),
+        IfThen(AJson.GetValue<Integer>('codvendedor', 0) > 0,
+          AJson.GetValue<Integer>('codvendedor', 0), FMatriculaLogada),
+        IfThen(LEmOferta, 'S', 'N'),
+        LPTabela,
+        LQuery.FieldByName('prod_origem').AsString,
+        FSQLite.ObterEstado(KEY_CODFILIAL, ''),
+        StrToIntDef(FSQLite.ObterEstado(KEY_NUMCAIXA, '1'), 1),
+        FSQLite.ObterEstado(KEY_NUMSERIE, ''),
+        LQtUnit
+      ]
+    );
+
+    AtualizarTotaisCupom(FCupomAtualId);
+
+    LDados := TJSONObject.Create;
+    LDados.AddPair('numSeqItem', TJSONNumber.Create(LNumSeq));
+    LDados.AddPair('codprod', TJSONNumber.Create(LCodProd));
+    LDados.AddPair('descricao', LDescricao);
+    LDados.AddPair('unidade', LUnidade);
+    LDados.AddPair('quantidade', TJSONNumber.Create(LQtde));
+    LDados.AddPair('precoUnit', TJSONNumber.Create(LPrecoUnit));
+    LDados.AddPair('valorBruto', TJSONNumber.Create(LValorBruto));
+    LDados.AddPair('desconto', TJSONNumber.Create(LDesconto));
+    LDados.AddPair('valorTotal', TJSONNumber.Create(LValorTotal));
+    LDados.AddPair('maxPerDesc', TJSONNumber.Create(LMaxPerDesc));
+    LDados.AddPair('totalCupom', TJSONNumber.Create(CalcularTotalCupom(FCupomAtualId)));
+
+    Result := CriarRespostaSucesso('Item adicionado', LDados);
   finally
-    LJson.Free;
+    LQuery.Free;
   end;
 end;
 
@@ -1735,6 +1789,7 @@ begin
       'obscancel = :p0 WHERE id = ' + IntToStr(FCupomAtualId),
       [LObs]
     );
+    AvisarVendaCancelada(FCupomAtualId);
 
     FEstadoCaixa := ecLivre;
     FSQLite.SalvarEstado(KEY_ESTADO, IntToStr(Ord(FEstadoCaixa)));
@@ -1841,6 +1896,8 @@ begin
 
     if LValor <= 0 then
       Exit(CriarRespostaErro('Valor invalido'));
+    if ErroValorLimitePagamento(LValor) <> '' then
+      Exit(CriarRespostaErro(ErroValorLimitePagamento(LValor)));
 
     // Sem estas guardas o pagamento entrava com cupom_id 0 (caixa fechado ou
     // livre, front dessincronizado) e virava linha orfa em cupom_pagamentos,
@@ -2081,6 +2138,12 @@ begin
   LTotal := CalcularTotalCupom(FCupomAtualId);
   if LTotal <= 0 then
     Exit(CriarRespostaErro('Orcamento com valor zerado'));
+
+  // Viraria um segundo orcamento, e o pedido continuaria aberto no ERP
+  if NumPedidoDoCupom(FCupomAtualId) > 0 then
+    Exit(CriarRespostaErro(Format('Esta venda veio do pedido %d, que ja esta em ' +
+      'orcamento no ERP. Para devolve-lo, cancele a venda (F12).',
+      [NumPedidoDoCupom(FCupomAtualId)])));
 
   // Pagamento registrado (inclusive TEF aprovado) e' dinheiro recebido: isso
   // e' venda, nao orcamento. O operador remove os pagamentos antes.
@@ -2753,6 +2816,8 @@ begin
 
   try
     LValor := LJson.GetValue<Double>('valor', 0);
+    if ErroValorLimitePagamento(LValor) <> '' then
+      Exit(CriarRespostaErro(ErroValorLimitePagamento(LValor)));
 
     if not ObterPixCDMgr.CriarCobranca(LValor, LTxId, LPayload, LErro) then
       Exit(CriarRespostaErro(LErro));
@@ -4362,6 +4427,355 @@ begin
 end;
 
 // =========================================================================
+// PEDIDOS DO ERP EM ORCAMENTO (F7)
+// =========================================================================
+
+{ Retorna na hora: o Oracle pode demorar e a tela nao pode congelar. 'seq'
+  volta no 'pedidosERP' para a tela descartar resposta atrasada. }
+function TApoloBridge.DoListarPedidosERP(const AData: string): string;
+var
+  LJson: TJSONObject;
+  LFiltro, LConnStr, LOpcoes, LCodFilial: string;
+  LDias, LSeq, LNumCaixa: Integer;
+begin
+  LJson := TJSONObject.ParseJSONValue(AData) as TJSONObject;
+  if LJson = nil then Exit(CriarRespostaErro('Dados invalidos'));
+  try
+    LFiltro := LJson.GetValue<string>('filtro', '');
+    LDias := EnsureRange(LJson.GetValue<Integer>('dias', 30), 0, 3650);
+    LSeq := LJson.GetValue<Integer>('seq', 0);
+  finally
+    LJson.Free;
+  end;
+
+  LConnStr := DmApoloWeb.UniConnOracle.ConnectString;
+  LOpcoes := DmApoloWeb.UniConnOracle.SpecificOptions.Text;
+  LCodFilial := FSQLite.ObterEstado(KEY_CODFILIAL, '');
+  LNumCaixa := StrToIntDef(FSQLite.ObterEstado(KEY_NUMCAIXA, '1'), 1);
+
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      LConn: TUniConnection;
+      LLista: TJSONArray;
+      LResp: TJSONObject;
+      LTexto: string;
+    begin
+      LResp := TJSONObject.Create;
+      try
+        LResp.AddPair('seq', TJSONNumber.Create(LSeq));
+        try
+          LConn := CriarConexaoPedidos(LConnStr, LOpcoes);
+          try
+            LLista := ListarPedidosERP(LConn, LCodFilial, LFiltro, LNumCaixa, LDias);
+          finally
+            LConn.Free;
+          end;
+          LResp.AddPair('sucesso', TJSONBool.Create(True));
+          LResp.AddPair('pedidos', LLista);
+        except
+          on E: Exception do
+          begin
+            SyncLog('PEDIDO ERP: lista - [%s] %s', [E.ClassName, E.Message]);
+            LResp.AddPair('sucesso', TJSONBool.Create(False));
+            LResp.AddPair('erro', MensagemErroPedido(E));
+          end;
+        end;
+        LTexto := LResp.ToJSON;
+      finally
+        LResp.Free;
+      end;
+
+      TThread.Queue(nil,
+        procedure
+        begin
+          if Assigned(FOnEnviarParaJS) then
+            FOnEnviarParaJS('pedidosERP', LTexto);
+        end);
+    end
+  ).Start;
+
+  Result := CriarRespostaSucesso('Consultando pedidos...');
+end;
+
+{ Reserva o pedido no Oracle (thread) e abre a venda com os itens dele (thread
+  principal). Nao entrou na venda por qualquer motivo: a reserva e' devolvida. }
+function TApoloBridge.DoCarregarPedidoERP(const AData: string): string;
+var
+  LJson: TJSONObject;
+  LConnStr, LOpcoes, LCodFilial: string;
+  LNumCaixa, LMatricula: Integer;
+  LNumTrans: Int64;
+  LQuery: TUniQuery;
+begin
+  if FEstadoCaixa <> ecLivre then
+    Exit(CriarRespostaErro('Finalize ou cancele a venda em andamento antes de carregar um pedido'));
+  if FMatriculaLogada = 0 then
+    Exit(CriarRespostaErro('Nenhum operador logado'));
+  if FCarregandoPedido then
+    Exit(CriarRespostaErro('Ja ha um pedido sendo carregado'));
+
+  LJson := TJSONObject.ParseJSONValue(AData) as TJSONObject;
+  if LJson = nil then Exit(CriarRespostaErro('Dados invalidos'));
+  try
+    LNumTrans := LJson.GetValue<Int64>('numtrans', 0);
+  finally
+    LJson.Free;
+  end;
+  if LNumTrans <= 0 then
+    Exit(CriarRespostaErro('Pedido invalido'));
+
+  // Vendido aqui e talvez ainda nao enviado: o Oracle nao sabe, o SQLite sabe
+  LQuery := FSQLite.ExecutarSelect(
+    'SELECT c.numcupom FROM cupom_pedido p JOIN cupons c ON c.id = p.cupom_id ' +
+    'WHERE p.numtrans = ' + IntToStr(LNumTrans) + ' AND c.codoper = ''V'' ' +
+    'AND COALESCE(c.dthrfimvenda, '''') <> '''' LIMIT 1');
+  try
+    if not LQuery.IsEmpty then
+      Exit(CriarRespostaErro('Pedido ja faturado neste caixa, cupom ' +
+        LQuery.FieldByName('numcupom').AsString));
+  finally
+    LQuery.Free;
+  end;
+
+  LConnStr := DmApoloWeb.UniConnOracle.ConnectString;
+  LOpcoes := DmApoloWeb.UniConnOracle.SpecificOptions.Text;
+  LCodFilial := FSQLite.ObterEstado(KEY_CODFILIAL, '');
+  LNumCaixa := StrToIntDef(FSQLite.ObterEstado(KEY_NUMCAIXA, '1'), 1);
+  LMatricula := FMatriculaLogada;
+  FCarregandoPedido := True;
+  SyncLog('PEDIDO ERP %d: carregando', [LNumTrans]);
+
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      LConn: TUniConnection;
+      LPedido: TPedidoERP;
+      LErro: string;
+      LReservado, LEntrou: Boolean;
+    begin
+      LErro := '';
+      LReservado := False;
+      LEntrou := False;
+      LConn := nil;
+      try
+        try
+          LConn := CriarConexaoPedidos(LConnStr, LOpcoes);
+          LPedido := ReservarPedidoERP(LConn, LCodFilial, LNumCaixa, LMatricula, LNumTrans);
+          LReservado := True;
+        except
+          on E: Exception do
+          begin
+            LErro := MensagemErroPedido(E);
+            SyncLog('PEDIDO ERP %d: carga - [%s] %s', [LNumTrans, E.ClassName, E.Message]);
+          end;
+        end;
+
+        // Synchronize: so depois de saber se entrou na venda da para decidir
+        // se a reserva fica
+        TThread.Synchronize(nil,
+          procedure
+          var
+            LResp, LDados: TJSONObject;
+          begin
+            FCarregandoPedido := False;
+            LDados := nil;
+            if LErro = '' then
+              try
+                LErro := MotivoPedidoNaoEntra(LPedido);
+                if LErro = '' then
+                begin
+                  LDados := RegistrarPedidoNaVenda(LPedido, LCodFilial, LNumCaixa);
+                  LEntrou := True;
+                end;
+              except
+                on E: Exception do
+                begin
+                  LErro := 'Falha ao registrar o pedido na venda: ' + E.Message;
+                  SyncLog('PEDIDO ERP %d: registro - [%s] %s',
+                    [LNumTrans, E.ClassName, E.Message]);
+                end;
+              end;
+
+            LResp := TJSONObject.Create;
+            try
+              LResp.AddPair('sucesso', TJSONBool.Create(LEntrou));
+              LResp.AddPair('erro', LErro);
+              if LDados <> nil then
+                LResp.AddPair('dados', LDados);
+              if Assigned(FOnEnviarParaJS) then
+                FOnEnviarParaJS('pedidoCarregado', LResp.ToJSON);
+            finally
+              LResp.Free;
+            end;
+          end);
+
+        if LReservado and not LEntrou then
+          try
+            LiberarPedidoERP(LConn, LCodFilial, LNumCaixa, LNumTrans);
+          except
+            // Continua reservado para ESTE caixa, que pode carregar de novo
+            on E: Exception do
+              SyncLog('PEDIDO ERP %d: devolucao - [%s] %s',
+                [LNumTrans, E.ClassName, E.Message]);
+          end;
+      finally
+        LConn.Free;
+      end;
+    end
+  ).Start;
+
+  Result := CriarRespostaSucesso('Carregando pedido...');
+end;
+
+// Motivo para o pedido reservado nao virar venda neste caixa; '' = pode entrar
+function TApoloBridge.MotivoPedidoNaoEntra(const APedido: TPedidoERP): string;
+var
+  LItem: TItemPedidoERP;
+  LFaltam: string;
+  LQtdFaltam: Integer;
+begin
+  Result := '';
+  // O operador pode ter bipado um produto enquanto o Oracle respondia
+  if FEstadoCaixa <> ecLivre then
+    Exit('Uma venda foi iniciada enquanto o pedido carregava. ' +
+      'Finalize-a e carregue o pedido de novo.');
+
+  LFaltam := '';
+  LQtdFaltam := 0;
+  for LItem in APedido.Itens do
+    if Integer(FSQLite.ExecutarScalar('SELECT COUNT(*) FROM produtos WHERE codprod = ' +
+         IntToStr(LItem.CodProd))) = 0 then
+    begin
+      Inc(LQtdFaltam);
+      if LQtdFaltam <= 3 then
+        LFaltam := LFaltam + IfThen(LFaltam <> '', '; ', '') +
+          IntToStr(LItem.CodProd) + ' - ' + LItem.Descricao;
+    end;
+  if LQtdFaltam > 0 then
+    Result := Format('%d produto(s) do pedido nao estao neste caixa: %s%s. ' +
+      'Faca a carga geral (F5) e tente de novo.',
+      [LQtdFaltam, LFaltam, IfThen(LQtdFaltam > 3, '...', '')]);
+end;
+
+// Abre a venda com os itens, o cliente e o acrescimo do pedido. Levanta excecao
+// (com a venda ja desfeita) se algum item for recusado.
+function TApoloBridge.RegistrarPedidoNaVenda(const APedido: TPedidoERP;
+  const ACodFilial: string; ANumCaixa: Integer): TJSONObject;
+
+  procedure Conferir(const AResposta: string);
+  var
+    LResp: TJSONObject;
+    LMsg: string;
+  begin
+    LMsg := 'resposta invalida';
+    LResp := TJSONObject.ParseJSONValue(AResposta) as TJSONObject;
+    if LResp <> nil then
+    try
+      if LResp.GetValue<Boolean>('sucesso', False) then Exit;
+      LMsg := LResp.GetValue<string>('mensagem', 'erro desconhecido');
+    finally
+      LResp.Free;
+    end;
+    raise Exception.Create(LMsg);
+  end;
+
+var
+  LItem: TItemPedidoERP;
+  LJson: TJSONObject;
+  LCupomId: Integer;
+  LTotal: Double;
+begin
+  Conferir(DoIniciarVenda('{}'));
+  LCupomId := FCupomAtualId;
+  try
+    // Antes dos itens: caindo no meio, a venda restaurada continua amarrada
+    // ao pedido e o cancelamento dela devolve a reserva
+    FSQLite.ExecutarSQL(
+      'INSERT INTO cupom_pedido (cupom_id, numtrans, numped, codfilial, numcaixa) ' +
+      'VALUES (:p0, :p1, :p2, :p3, :p4)',
+      [LCupomId, APedido.NumTrans, APedido.NumPed, ACodFilial, ANumCaixa]);
+
+    for LItem in APedido.Itens do
+    begin
+      LJson := TJSONObject.Create;
+      try
+        LJson.AddPair('codprod', TJSONNumber.Create(LItem.CodProd));
+        LJson.AddPair('codbarra', LItem.CodBarra);
+        LJson.AddPair('quantidade', TJSONNumber.Create(LItem.Qt));
+        LJson.AddPair('qtunit', TJSONNumber.Create(LItem.QtUnit));
+        LJson.AddPair('precoManual', TJSONNumber.Create(LItem.PUnit));
+        LJson.AddPair('ptabela', TJSONNumber.Create(LItem.PTabela));
+        LJson.AddPair('codvendedor', TJSONNumber.Create(APedido.CodVendedor));
+        Conferir(AdicionarItem(LJson, True));
+      finally
+        LJson.Free;
+      end;
+    end;
+
+    FSQLite.ExecutarSQL(
+      'UPDATE cupons SET codcli = :p0, cpf_cnpj = :p1, descnomecliente = :p2, ' +
+      'valorencargo = :p3, valordescsubtotal = :p4, numped = :p5 WHERE id = :p6',
+      [APedido.CodCli, APedido.CpfCnpj,
+       Copy(APedido.NomeCliente, 1, TAM_NOME_CLIENTE), APedido.Acrescimo,
+       APedido.Desconto, APedido.NumPed, LCupomId]);
+    AtualizarTotaisCupom(LCupomId);
+  except
+    // Cancela o cupom parcial; a reserva e' devolvida por quem chamou
+    FSQLite.ExecutarSQL(
+      'UPDATE cupons SET codoper = ''C'', dthrfimvenda = datetime(''now'',''localtime''), ' +
+      'obscancel = ''Pedido do ERP nao carregado'' WHERE id = ' + IntToStr(LCupomId));
+    FEstadoCaixa := ecLivre;
+    FSQLite.SalvarEstado(KEY_ESTADO, IntToStr(Ord(FEstadoCaixa)));
+    FCupomAtualId := 0;
+    raise;
+  end;
+
+  LTotal := CalcularTotalCupom(LCupomId);
+  SyncLog('PEDIDO ERP %d (numped %d): cupom=%d, %d itens, total=%.2f (pedido %.2f)',
+    [APedido.NumTrans, APedido.NumPed, LCupomId, Length(APedido.Itens), LTotal,
+    APedido.VlTotal]);
+
+  Result := TJSONObject.Create;
+  Result.AddPair('cupomId', TJSONNumber.Create(LCupomId));
+  Result.AddPair('numCupom', TJSONNumber.Create(Integer(FSQLite.ExecutarScalar(
+    'SELECT numcupom FROM cupons WHERE id = ' + IntToStr(LCupomId)))));
+  Result.AddPair('numtrans', TJSONNumber.Create(APedido.NumTrans));
+  Result.AddPair('numped', TJSONNumber.Create(APedido.NumPed));
+  Result.AddPair('codcli', TJSONNumber.Create(APedido.CodCli));
+  Result.AddPair('nome', APedido.NomeCliente);
+  Result.AddPair('cpfCnpj', APedido.CpfCnpj);
+  Result.AddPair('vendedor', APedido.NomeVendedor);
+  Result.AddPair('codcob', APedido.CodCob);
+  Result.AddPair('obs', APedido.Obs);
+  Result.AddPair('qtdItens', TJSONNumber.Create(Length(APedido.Itens)));
+  Result.AddPair('total', TJSONNumber.Create(LTotal));
+  Result.AddPair('desconto', TJSONNumber.Create(APedido.Desconto));
+  Result.AddPair('totalPedido', TJSONNumber.Create(APedido.VlTotal));
+end;
+
+// Pedido do ERP que deu origem ao cupom (numero do pedido ou, sem ele, a
+// transacao); 0 = venda comum
+function TApoloBridge.NumPedidoDoCupom(ACupomId: Integer): Int64;
+var
+  LVal: Variant;
+begin
+  Result := 0;
+  LVal := FSQLite.ExecutarScalar(
+    'SELECT CASE WHEN COALESCE(numped, 0) > 0 THEN numped ELSE numtrans END ' +
+    'FROM cupom_pedido WHERE cupom_id = ' + IntToStr(ACupomId));
+  if not (VarIsNull(LVal) or VarIsEmpty(LVal)) then
+    Result := LVal;
+end;
+
+// Venda cancelada que veio de um pedido: a fila de upload devolve a reserva
+procedure TApoloBridge.AvisarVendaCancelada(ACupomId: Integer);
+begin
+  if (NumPedidoDoCupom(ACupomId) > 0) and Assigned(FOnEnviarPendentes) then
+    FOnEnviarPendentes;
+end;
+
+// =========================================================================
 // UTILIDADES
 // =========================================================================
 
@@ -5750,6 +6164,8 @@ begin
 
     if LValor <= 0 then
       Exit(CriarRespostaErro('Valor invalido'));
+    if ErroValorLimitePagamento(LValor) <> '' then
+      Exit(CriarRespostaErro(ErroValorLimitePagamento(LValor)));
 
     // Transicionar para estado pagamento se necessario
     if FEstadoCaixa = ecRegistrando then

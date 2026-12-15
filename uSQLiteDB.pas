@@ -360,6 +360,7 @@ begin
     ExecutarSQL('DROP TABLE IF EXISTS cupom_pagamentos');
     ExecutarSQL('DROP TABLE IF EXISTS cupom_itens');
     ExecutarSQL('DROP TABLE IF EXISTS cancelamento_erp');
+    ExecutarSQL('DROP TABLE IF EXISTS cupom_pedido');
     ExecutarSQL('DROP TABLE IF EXISTS cupons');
     ExecutarSQL('DROP TABLE IF EXISTS nfce_contingencia');
     ExecutarSQL('DROP TABLE IF EXISTS numerario');
@@ -406,6 +407,19 @@ begin
     '  tentativas INTEGER DEFAULT 0,' +
     '  dthr_tentativa TEXT,' +
     '  mensagem TEXT' +
+    ')'
+  );
+
+  // Cupom que veio de um pedido do ERP (F7, uPedidosERP). Tambem fora do
+  // versionamento. liberado = 1: venda cancelada e reserva devolvida no Oracle.
+  ExecutarSQL(
+    'CREATE TABLE IF NOT EXISTS cupom_pedido (' +
+    '  cupom_id INTEGER PRIMARY KEY,' +
+    '  numtrans INTEGER NOT NULL,' +
+    '  numped INTEGER DEFAULT 0,' +
+    '  codfilial TEXT,' +
+    '  numcaixa INTEGER,' +
+    '  liberado INTEGER DEFAULT 0' +
     ')'
   );
 
